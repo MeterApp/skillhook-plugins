@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "skillhook-cloud": {
+      "url": "https://skillhook.dev/api/mcp"
+    }
+  }
+}

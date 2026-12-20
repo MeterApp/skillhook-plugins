@@ -40,7 +40,7 @@ Always start with `describe_cloud`. It returns the machines, `needs_attention` a
 
 | In `needs_attention` | Look closer with | Typical action |
 |---|---|---|
-| `waiting_jobs`: agents that asked a person something, or finished needing one | `get_job` (the question, its options and the one the agent recommends, the agent's progress and response) | Ask the person, then `answer_job {job, answer, option}` (`options` for the picks of a multiple-choice question); never answer on their behalf unless they told you what to say |
+| `waiting_jobs`: agents that asked a person something, or finished needing one | `get_job` (the question, its options and the one the agent recommends, the agent's progress and response) | Ask the person, then `answer_job {job, answer, option}` (`options` for the picks of a multiple-choice question); never answer on their behalf unless they told you what to say. When the question no longer needs anyone (it went stale, the finding cleared by itself), `close_job {job, reason}` takes it out of the inbox without resuming the agent |
 | `failed_jobs_24h` | `get_job` (`failure.kind`, `result`, `timeline`), `get_job_artifact {name: stderr}` or `stdout` | Fix the cause (below), then `replay_job` |
 | `rejected_deliveries_24h` | `get_delivery` (`code`, `reason`, headers) | Fix the sender or the secret, then `replay_delivery {force: true}` if the delivery was genuine |
 | `failing_checks` | `get_machine` (each check with `hint`, the fix) | Tell the person the fix on that machine; `send_command health.get {deep: true, refresh: true}` checks again |
@@ -128,3 +128,9 @@ person pays in the browser, and switching or cancelling a paid plan is their cli
 `--json` prints the cloud's answer as it came. A tool's options follow its name. skillhook's own options (`--json`,
 `--help`, `--version`, `--dir`) mean the same anywhere on the line, so a text that is one of them goes after an equals
 sign: `--answer=--help`.
+
+## Learning from releases
+
+For improvement work, start with `get_research` by topic across products, then by project for releases and checks due. Check prior failures, stop reasons and open tests before proposing another. Prioritise sustained gains and replicate a single win on a fresh cohort. For a retry cite its parent and explain the adaptation.
+
+Within the existing charter, use `save_stream` for the project and rationale, `save_measure` before exposure, and `record_change` to link the repository, PR number and stream. Record production only with verified deployment evidence. Have a separate reviewer use `grade_measure` with a lesson and follow-up or a reason to stop. Keep evidence aggregate and redacted. If a tool is missing, report the gap. Never infer approval from an earlier decision.

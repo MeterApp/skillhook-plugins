@@ -41,11 +41,12 @@ Start from an example when one is close — `skillhook skills examples`, then `s
 | `dedupe` | `{ path: … }` or `{ header: … }`: the value that identifies a delivery; `in_flight: false` lets identical payloads run at the same time | the provider's delivery id; in-flight de-duplication on |
 | `env` | names of secrets saved with `skillhook secret set` that the agent may see, e.g. `[GRANOLA_API_KEY]` | none |
 | `concurrency` | jobs of this skill allowed at once | 1 |
-| `claude` | `permission_mode`, `allowed_tools`, `disallowed_tools`, `add_dirs`, `max_budget_usd`, `append_system_prompt`, `args`, `config_dir` (the Claude login to run as: `CLAUDE_CONFIG_DIR`) | server `runners.claude` |
+| `claude` | `permission_mode`, `allowed_tools`, `disallowed_tools`, `add_dirs`, `max_budget_usd`, `append_system_prompt`, `args`, `config_dir` (the Claude login to run as: `CLAUDE_CONFIG_DIR`), `mcp_servers` (name → `{command, args, env}` or `{url, headers}`: MCP servers the skill's runs get, their tools allowed; write a secret as `${NAME}` and never its value), `strict_mcp` (only those servers) | server `runners.claude` |
 | `codex` | `sandbox` (`read-only` \| `workspace-write` \| `danger-full-access`), `network_access`, `profile`, `add_dirs`, `args` | `workspace-write`, network on |
 | `shell` | `{ command: "…" }` — a script instead of an agent; payload on stdin, `SKILLHOOK_*` variables set | — |
 | `response` | `{ mode: text \| file \| structured, schema? }`: how the task outcome (`completed`, `partial`, `needs_human`, `nothing_to_do`, `failed`) is reported: `response.json` in the job directory, or a JSON answer forced through `claude --json-schema` / `codex --output-schema` | `text`: the agent may write `response.json`; otherwise the outcome is `unknown` |
-| `fallback` | `{ runners: [codex], on: [not_ready] }`: another runner when this one is not installed or not logged in (checked before the run); `on` may add `auth`, `usage_limit`, `rate_limit`, `crash` to re-run a job that failed that way before the agent did anything | `defaults.fallback`, else none |
+| `task` | the kind of work (`coding`, `audit`, …): the machine's `tasks.<name>.runners` then picks the runner this kind prefers, and the next one when that runner cannot run or is near its usage limits; `runner` and `fallback` here win | none |
+| `fallback` | `{ runners: [codex], on: [not_ready] }`: another runner when this one is not installed or not logged in (checked before the run); `near_limit` moves the job before the run when every account is close to a usage limit and the other runner has usage left; `on` may add `auth`, `usage_limit`, `rate_limit`, `crash` to re-run a job that failed that way before the agent did anything | `defaults.fallback`, else none |
 | `retry` | `{ attempts: 1–3, on: [rate_limit, crash], backoff_seconds: 30 }`: run again on the same runner after such a failure, before the agent did anything | none |
 | `agent_api` | how the agent reaches the job API while it runs (progress, asking a person, the outcome): `mcp` injects `job_*` tools, `cli` relies on `skillhook job …`, `none` mentions neither | `mcp` (`cli` for `runner: shell`) |
 | `human_wait_seconds` | how long one `job_ask_human` / `skillhook job ask` waits for a person; the timeout clock pauses meanwhile | 300 |
@@ -60,13 +61,15 @@ Unknown keys fail validation and the skill stops routing — `skillhook skills v
 When the webhook belongs to a repository (pull the checkout after a merge, run a script on deploy, triage that repository's issues), put the mapping in a `skillhook.yaml` at its root instead of `~/.skillhook/skills`, so it is reviewed and versioned with the code and identical on every machine that runs `skillhook link <repo>`:
 
 ```yaml
+skills:
+  issue-triage: .claude/skills/issue-triage   # the skills this repository owns, by name (the SKILL.md's name): hooks refer to them as @name
 hooks:
   pull-after-merge:                      # POST /hooks/pull-after-merge
     run: git pull --ff-only              # a shell command in the repository, payload on stdin; no agent
     auth: { type: github, secret_env: GITHUB_WEBHOOK_SECRET }
     when: [{ header: x-github-event, equals: pull_request }, { path: action, equals: closed }, { path: pull_request.merged, equals: true }]
-  issue-triage:
-    skill: .claude/skills/issue-triage   # a SKILL.md directory in the repository, served under this hook's name
+  issue-opened:
+    skill: "@issue-triage"               # a declared skill (a path to a SKILL.md directory works too), served under this hook's name
     when: [{ header: x-github-event, equals: issues }, { path: action, equals: opened }]
     auth: { type: github, secret_env: GITHUB_WEBHOOK_SECRET }
   summarize:
@@ -74,57 +77,31 @@ hooks:
     model: haiku
 ```
 
-Each hook is exactly one of `run` / `skill` / `prompt` plus any key of the table above. Differences from a skill directory: `cwd` defaults to the repository (a relative `cwd` is resolved against it), the default secret is `SKILLHOOK_SECRET_<HOOK>`, and keys on a `skill:` hook replace the same keys of the SKILL.md's block (so one SKILL.md can back several hooks with different filters). `run` commands read the payload from stdin or `$SKILLHOOK_PAYLOAD_PATH`; never build the command line from payload data. Scaffold with `skillhook projects init` (MCP `link_project` with `init: true`), check with `skillhook skills validate`, test with `skillhook run <hook> --payload … --dry-run` like any skill. Secrets are named in the file and set per machine with `skillhook secret set`. Reference: docs/projects.md.
+Each hook is exactly one of `run` / `skill` / `prompt` plus any key of the table above. A top-level `skills:` map (`name: path`, or `name: { path }`) declares the skills the repository owns; every entry is checked whether a hook uses it or not, and `skill: "@name"` refers to one. Differences from a skill directory: `cwd` defaults to the repository (a relative `cwd` is resolved against it), the default secret is `SKILLHOOK_SECRET_<HOOK>`, and keys on a `skill:` hook replace the same keys of the SKILL.md's block (so one SKILL.md can back several hooks with different filters). `run` commands read the payload from stdin or `$SKILLHOOK_PAYLOAD_PATH`; never build the command line from payload data. Scaffold with `skillhook projects init` (MCP `link_project` with `init: true`), check with `skillhook projects check --strict` in the repository (no server or secrets needed) and `skillhook skills validate` on the machine, test with `skillhook run <hook> --payload … --dry-run` like any skill. Secrets are named in the file and set per machine with `skillhook secret set`. Reference: docs/projects.md.
+
+### Before committing a `skillhook.yaml`
+
+The mistakes that reach production most often, each caught here instead:
+
+1. `skillhook projects check --strict` passes: every hook compiles, every `@skill` exists, every script a `run:` names is in the repository, no `cwd` or command spells out one person's home directory (use `~/…` or `$SKILLHOOK_SKILL_DIR/…`), and no webhook has `auth: none` unless `allow_ips` limits it to `localhost`. Add it to the repository's CI or pre-commit hook so the next edit is checked too.
+2. The auth matches the sender: the provider's preset (`github`, `sentry`, `stripe`, `slack`, `standard-webhooks`) when there is one, a bearer token for your own scripts. A local script that posts to a hook sends the same secret the hook names, and retries on failure, so a busy machine does not lose its message.
+3. Every secret the file names is set on each machine that links it (`skillhook skills validate` there), and given to the sender, before the provider's webhook is switched on.
+4. A scheduled hook nobody posts to has `webhook: false`, so it needs no secret.
+5. A hook another machine already serves under the same name is renamed: a home skill shadowing a project hook stops both from loading.
 
 ## Auth presets and what each verifies
 
-| `type` | Header(s) checked | Secret |
-| --- | --- | --- |
-| `bearer` (default) | `Authorization: Bearer <secret>`; `header:` names another header compared raw; `allow_query_token: true` also accepts `?token=` | skillhook generates it: `skillhook secret generate <skill>` |
-| `basic` | `Authorization: Basic base64(user:password)` | the `user:password` string |
-| `hmac` | `header` (default `x-signature-256`), `prefix` (`sha256=`), `encoding` hex/base64, `algorithm` sha256/sha1/sha512, optional `timestamp_header` (signs `<ts>.<body>`), `delivery_id_header` | generated, or the provider's |
-| `github` | `X-Hub-Signature-256: sha256=<hex>`; delivery id `X-GitHub-Delivery` | the webhook secret typed into GitHub |
-| `sentry` | `Sentry-Hook-Signature` (hex); delivery id `Request-ID` | the internal integration's Client Secret |
-| `linear` | `Linear-Signature` (hex); delivery id `Linear-Delivery` | the webhook signing secret |
-| `standard-webhooks`, `granola`, `svix` | `webhook-id` / `webhook-timestamp` / `webhook-signature` (`v1,<base64>`); svix also accepts `svix-*` | `whsec_…` |
-| `stripe` | `Stripe-Signature: t=…,v1=…` | endpoint signing secret `whsec_…` |
-| `slack` | `X-Slack-Signature` + `X-Slack-Request-Timestamp`; `url_verification` challenges are answered automatically | the app's signing secret |
-| `none` | nothing — combine with `allow_ips` | — |
-
-`secret_env` defaults to `SKILLHOOK_SECRET_<NAME>` (name uppercased, non-alphanumerics → `_`). Every type takes `allow_ips` (addresses or CIDRs); timestamped schemes take `tolerance_seconds` (default 300). Failed auth is `401`; a missing secret is `503 skill_not_configured`. Signature and authorization headers are stripped before the agent sees the request.
+`auth.type` is one of `bearer` (the default: a token skillhook generates), `basic`, `hmac`, `github`, `sentry`, `linear`, `standard-webhooks` / `granola` / `svix`, `stripe`, `slack` or `none` (only with `allow_ips`). Each verifies the provider's own signature header; the exact header, delivery id and which secret to use for each are in [references/reference.md](references/reference.md#auth-presets-and-what-each-verifies). Failed auth is `401`; a missing secret is `503 skill_not_configured`. Signature and authorization headers are stripped before the agent sees the request.
 
 ## Placeholders in the body
 
-| Placeholder | Value |
-| --- | --- |
-| `{{payload}}` | pretty-printed JSON body (or the raw text); truncated inline past `jobs.inline_payload_max_bytes`, the file on disk is complete |
-| `{{payload.a.b}}`, `{{payload.items.0.id}}` | one field: strings raw, objects and arrays as JSON, missing → empty |
-| `{{payload_json}}` | compact JSON |
-| `{{payload_path}}`, `{{event_path}}` | `payload.json` / `event.json` in the job directory |
-| `{{headers}}`, `{{headers.x-github-event}}` | redacted headers (no auth or signature headers) |
-| `{{query.foo}}` | a query-string parameter |
-| `{{job_id}}`, `{{job_dir}}`, `{{skill_name}}`, `{{skill_dir}}` | run identity and where to write artifacts |
-| `{{received_at}}`, `{{source_ip}}`, `{{delivery_id}}`, `{{trigger}}` | metadata; `trigger` is `webhook`, `cli`, `mcp`, `api` or `schedule` |
+`{{payload}}` (pretty JSON), `{{payload.a.b}}` (one field), `{{payload_json}}`, `{{payload_path}}`, `{{headers.x}}`, `{{query.x}}`, `{{job_id}}`, `{{job_dir}}`, `{{skill_dir}}`, `{{delivery_id}}`, `{{trigger}}` and more; the full table and the agent's `SKILLHOOK_*` run variables are in [references/reference.md](references/reference.md#placeholders-in-the-body).
 
 If the body never mentions `payload`, skillhook appends a `# Webhook event` section with metadata, `<webhook_headers>` and `<webhook_payload>`. As soon as you use `{{payload.x}}` it does not — quote what the agent needs yourself: `{{payload}}` in a fenced block for small payloads, or the key fields plus `{{payload_path}}` for large ones. References that render as multi-line JSON belong on their own line.
 
-The agent's environment also carries `SKILLHOOK_JOB_ID`, `SKILLHOOK_JOB_DIR`, `SKILLHOOK_PAYLOAD_PATH`, `SKILLHOOK_EVENT_PATH`, `SKILLHOOK_SKILL_DIR`, `SKILLHOOK_TRIGGER` and `SKILLHOOK_RUNNER`, and the skill and job directories are added with `--add-dir` when `cwd` is elsewhere.
-
 ## Schedules
 
-Work with no trigger (a sweep of overdue items, a weekday digest, a weekly report) gets a `schedule:` instead of, or next to, its webhook:
-
-```yaml
-skillhook:
-  webhook: false                       # schedule-only: no URL, no secret
-  schedule:
-    cron: "5 9 * * 1-5"                # five fields or @hourly/@daily/@weekly/@monthly; read in `timezone`
-    timezone: America/New_York
-    catch_up: latest                   # slots missed while asleep: latest (default) | all (≤24) | none
-    overlap: skip                      # previous run still going: skip (default) | queue
-```
-
-The payload is skillhook's: `{ scheduled_for: <ISO instant>, schedule: { cron, timezone, slot: "2026-09-24T09:05", fired_at, caught_up, manual }, ...payload }`, so write the body around `{{payload.scheduled_for}}` or `{{payload.schedule.slot}}` and say what "now" means for the task. Each slot fires once (a restart or a repeated fall-back hour cannot double it); a newly added schedule waits for its next slot. Test with `skillhook schedules next <name>` (upcoming times) and `skillhook schedules run <name> --wait 60` (fires now with `manual: true`). Reference: docs/schedules.md.
+Work with no trigger (a sweep of overdue items, a weekday digest, a weekly report) gets a `schedule:` (`cron`, `timezone`, `catch_up`, `overlap`) instead of, or next to, its webhook; `webhook: false` makes it schedule-only. Write the body around `{{payload.scheduled_for}}` and say what "now" means for the task. Test with `skillhook schedules next <name>` and `skillhook schedules run <name> --wait 60`. The block, the payload a schedule sends and how slots fire are in [references/reference.md](references/reference.md#schedules).
 
 ## `when` filters and `dedupe`
 
@@ -137,13 +114,11 @@ when:
   - { path: issue.labels, matches: '"name":"agent"' }   # arrays of objects: regex over their JSON
 ```
 
-Dedupe runs before the filter. GitHub, Sentry, Linear and Standard-Webhooks senders carry a delivery id, and skillhook drops repeats of it for `jobs.dedupe_window_seconds` (24 hours). `dedupe: { path: note_id }` makes the *entity* the key instead — one run per note, issue or order, however many events arrive. Duplicates get `200 {"duplicate": true, "job_id": …}`.
-
-Separately, after the filter, a delivery whose payload and query string equal those of a job of the same skill that is still queued or running is folded into that job (`200 {"duplicate": true, "in_flight": true, "job_id": …}`; with `?wait=` the caller gets that job's result). It runs again once the job has finished. This is on by default; set `dedupe: { in_flight: false }` only when each identical delivery must produce its own run (a button that queues one job per press).
+Dedupe runs before the filter: repeats of a sender's delivery id are dropped for 24 hours, `dedupe: { path: note_id }` makes the entity the key (one run per note, issue or order), and an identical delivery is folded into a job of the skill that is still running. Details and when to turn that off: [references/reference.md](references/reference.md#dedupe).
 
 ## Secrets
 
-A secret the agent needs is a secret saved with `skillhook secret set NAME` (MCP `set_secret`) and listed by name in `env:`; nothing else skillhook keeps reaches the agent, except the model provider's own settings (`ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*`, `CODEX_*`) and proxy/CA settings, which pass automatically. Webhook secrets (`SKILLHOOK_SECRET_*`) and the admin token never do. In the body, refer to a secret by its name ("the Granola API key is available as `GRANOLA_API_KEY`"); how a shell command in the body uses it is shown in [docs/skills.md](https://github.com/MeterApp/skillhook/blob/main/docs/skills.md#what-the-agent-receives). Never write a value into SKILL.md.
+A secret the agent needs is a secret saved with `skillhook secret set NAME` (MCP `set_secret`) and listed by name in `env:`; nothing else skillhook keeps reaches the agent, except the model provider's own settings (`ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*`, `CODEX_*`) and proxy/CA settings, which pass automatically. Webhook secrets (`SKILLHOOK_SECRET_*`) and the admin token never do. In the body, refer to a secret by its name ("the Granola API key is available as `GRANOLA_API_KEY`"); how a shell command in the body uses it is shown in [docs/skills.md](https://github.com/MeterApp/skillhook/blob/main/docs/skills.md#what-the-agent-receives). Never write a value into SKILL.md. Store the secret on the machine that serves the hook before the hook (or the `env:` name) merges: `skillhook env check` lists every name a skill or hook asks for that the machine does not hold, with the `skillhook secret set NAME --stdin` that fixes it; the hook still runs without it, so nothing else stops it.
 
 ## Writing the body
 
