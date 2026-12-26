@@ -1,6 +1,6 @@
 {
   "name": "skillhook",
-  "version": "0.29.6",
+  "version": "0.31.3",
   "description": "Turn this machine into a permanent, secure webhook endpoint that runs Agent Skills with Claude Code or Codex, and run your whole Skillhook Cloud organisation from the agent. Three skills teach the agent to install and expose skillhook, to write good webhook skills and to operate the fleet; the hosted Skillhook Cloud MCP server works every machine as the dashboard does (what needs a person, failures, stats, answers, replays, runs, hosted URLs).",
   "author": {
     "name": "Meter",
